@@ -1,0 +1,21 @@
+{
+  "name": "viz",
+  "version": "1.0.0",
+  "description": "Music visualizer engineering — patterns, recipes, and references for building audio-reactive 2D/3D art across web (Three.js r128 + Canvas 2D) and iOS (Metal fragment shaders), with web ↔ iOS parity guidance and an Apple MetalSampleCode index.",
+  "author": {
+    "name": "Joey Villarreal",
+    "url": "https://github.com/jayvee6"
+  },
+  "homepage": "https://github.com/jayvee6/viz-plugin",
+  "license": "MIT",
+  "keywords": [
+    "music-visualizer",
+    "audio-reactive",
+    "shaders",
+    "threejs",
+    "metal",
+    "glsl",
+    "raymarching",
+    "pbr"
+  ]
+}
