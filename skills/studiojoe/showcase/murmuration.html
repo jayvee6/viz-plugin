@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Murmuration — studiojoe showcase</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: -apple-system, system-ui, sans-serif; }
+canvas { display: block; width: 100vw; height: 100vh; }
+.nav { position: fixed; top: 16px; left: 16px; z-index: 10; display: flex; gap: 10px; }
+.nav a { color: #f2f2f7; text-decoration: none; font-size: 12px; background: rgba(0,0,0,0.5); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); padding: 8px 14px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.1); }
+.nav a:hover { background: rgba(0,0,0,0.7); }
+.title { position: fixed; bottom: 20px; left: 20px; z-index: 10; color: #f2f2f7; }
+.title h1 { font-size: 14px; font-weight: 600; margin: 0 0 4px; }
+.title p { font-size: 11px; color: #8a8a99; margin: 0; font-family: "SF Mono", ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<div class="nav"><a href="index.html">← showcase</a></div>
+<div class="title">
+  <h1>Murmuration</h1>
+  <p>Boids · 1200 birds · Rule of Seven · InstancedMesh · spatial grid</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script>
+// 3D Boids murmuration — Craig Reynolds' three rules + starling-style Rule of
+// Seven + uniform spatial-grid neighbour queries + Three.js InstancedMesh for
+// 1200 birds on a single draw call.
+//
+// Steering rules (weights tuned by feel):
+//   Cohesion   — steer toward center of mass of 7 nearest in visualRange
+//   Alignment  — match average velocity of those same 7
+//   Separation — steer away from ALL birds inside protectedRange
+//   Bounds     — soft inward force when outside a safe sphere
+// Speed is clamped to [minSpeed, maxSpeed] each frame so the flock keeps
+// moving even when steering forces cancel out.
+
+// ---------- Scene + renderer ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x8a6050, 0.0055);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.5, 600);
+camera.position.set(0, 20, 160);
+
+// Dusk-sky gradient via inside-out sphere shader — warm horizon, deep zenith
+const skyMat = new THREE.ShaderMaterial({
+  vertexShader: `
+    varying vec3 vDir;
+    void main() {
+      vDir = normalize(position);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    precision highp float;
+    varying vec3 vDir;
+    void main() {
+      float y = vDir.y * 0.5 + 0.5;
+      vec3 horizon = vec3(0.95, 0.55, 0.38);
+      vec3 mid     = vec3(0.42, 0.24, 0.34);
+      vec3 zenith  = vec3(0.03, 0.04, 0.12);
+      vec3 col = mix(horizon, mid, smoothstep(0.28, 0.55, y));
+      col      = mix(col, zenith, smoothstep(0.55, 1.0, y));
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+  side: THREE.BackSide,
+  depthWrite: false,
+});
+scene.add(new THREE.Mesh(new THREE.SphereGeometry(450, 32, 16), skyMat));
+
+// ---------- Boids parameters ----------
+const NUM_BIRDS        = 1200;
+const VISUAL_RANGE     = 40;
+const PROTECTED_RANGE  = 8;
+const MAX_SPEED        = 6;
+const MIN_SPEED        = 3;
+const BOUNDS_RADIUS    = 90;
+const BOUNDS_MARGIN    = 20;
+
+// Steering weights — per-second, multiplied by dt during integration. Tuned so
+// flocks form within a few seconds of start and stay cohesive without freezing.
+const COHESION_WEIGHT   = 0.8;
+const ALIGNMENT_WEIGHT  = 3.0;
+const SEPARATION_WEIGHT = 7.0;
+const BOUNDS_WEIGHT     = 4.0;
+
+// ---------- Bird state ----------
+const positions  = new Array(NUM_BIRDS);
+const velocities = new Array(NUM_BIRDS);
+
+for (let i = 0; i < NUM_BIRDS; i++) {
+  // Uniform-in-volume spawn inside bounds
+  const r = Math.cbrt(Math.random()) * (BOUNDS_RADIUS - BOUNDS_MARGIN);
+  const phi = Math.random() * Math.PI * 2;
+  const ct  = Math.random() * 2 - 1;
+  const st  = Math.sqrt(1 - ct * ct);
+  positions[i] = new THREE.Vector3(
+    r * st * Math.cos(phi),
+    r * ct,
+    r * st * Math.sin(phi),
+  );
+  // Random initial velocity at ~midSpeed
+  const spd = (MIN_SPEED + MAX_SPEED) / 2;
+  const vphi = Math.random() * Math.PI * 2;
+  const vct  = Math.random() * 2 - 1;
+  const vst  = Math.sqrt(1 - vct * vct);
+  velocities[i] = new THREE.Vector3(
+    spd * vst * Math.cos(vphi),
+    spd * vct,
+    spd * vst * Math.sin(vphi),
+  );
+}
+
+// ---------- Uniform spatial grid ----------
+// Cell size = visualRange, so a neighbour query only needs the 3x3x3 block
+// around a bird's cell (≤ 27 cells). String keys are O(1) hash ops and
+// avoid the integer-aliasing traps of composite numeric keys.
+const CELL_SIZE = VISUAL_RANGE;
+const grid = new Map();
+
+function cellKey(x, y, z) {
+  const cx = Math.floor(x / CELL_SIZE);
+  const cy = Math.floor(y / CELL_SIZE);
+  const cz = Math.floor(z / CELL_SIZE);
+  return cx + ',' + cy + ',' + cz;
+}
+
+function rebuildGrid() {
+  grid.clear();
+  for (let i = 0; i < NUM_BIRDS; i++) {
+    const p = positions[i];
+    const k = cellKey(p.x, p.y, p.z);
+    let bucket = grid.get(k);
+    if (!bucket) { bucket = []; grid.set(k, bucket); }
+    bucket.push(i);
+  }
+}
+
+const _candidates = [];
+function gatherNearby(position) {
+  _candidates.length = 0;
+  const cx = Math.floor(position.x / CELL_SIZE);
+  const cy = Math.floor(position.y / CELL_SIZE);
+  const cz = Math.floor(position.z / CELL_SIZE);
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const bucket = grid.get((cx+dx) + ',' + (cy+dy) + ',' + (cz+dz));
+        if (bucket) {
+          for (let k = 0; k < bucket.length; k++) _candidates.push(bucket[k]);
+        }
+      }
+    }
+  }
+  return _candidates;
+}
+
+// ---------- Instanced mesh ----------
+// Cone geometry with tip rotated to -Z so Object3D.lookAt (which orients -Z
+// at the target) aligns the tip with the velocity direction.
+const coneGeo = new THREE.ConeGeometry(0.35, 1.4, 4);
+coneGeo.rotateX(-Math.PI / 2);
+
+const birdMat = new THREE.MeshBasicMaterial({ color: 0x120c08, fog: true });
+const birdMesh = new THREE.InstancedMesh(coneGeo, birdMat, NUM_BIRDS);
+birdMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+scene.add(birdMesh);
+
+const dummyObj   = new THREE.Object3D();
+const lookTarget = new THREE.Vector3();
+
+// ---------- Physics step ----------
+// Reused scratch vectors — avoids per-frame allocation for 1200 birds.
+const tmpDelta = new THREE.Vector3();
+const tmpCoh   = new THREE.Vector3();
+const tmpAli   = new THREE.Vector3();
+const tmpSep   = new THREE.Vector3();
+
+// Fixed-size "top 7" sorted arrays — insertion sort is cheap at n=7.
+const top7dist = [Infinity, Infinity, Infinity, Infinity, Infinity, Infinity, Infinity];
+const top7idx  = [-1, -1, -1, -1, -1, -1, -1];
+
+function step(dt) {
+  rebuildGrid();
+
+  for (let i = 0; i < NUM_BIRDS; i++) {
+    const pos = positions[i];
+    const vel = velocities[i];
+
+    const cands = gatherNearby(pos);
+
+    // Reset per-bird accumulators
+    for (let k = 0; k < 7; k++) { top7dist[k] = Infinity; top7idx[k] = -1; }
+    tmpSep.set(0, 0, 0);
+    let sepCount = 0;
+
+    const visSq = VISUAL_RANGE * VISUAL_RANGE;
+    const protSq = PROTECTED_RANGE * PROTECTED_RANGE;
+
+    for (let k = 0; k < cands.length; k++) {
+      const j = cands[k];
+      if (j === i) continue;
+      const other = positions[j];
+      tmpDelta.subVectors(pos, other);
+      const d2 = tmpDelta.lengthSq();
+
+      // Separation — repel from everything inside protectedRange, weighted
+      // by 1/d so very close neighbours push much harder than distant ones.
+      if (d2 < protSq && d2 > 0.0001) {
+        tmpDelta.multiplyScalar(1 / d2);
+        tmpSep.add(tmpDelta);
+        sepCount++;
+      }
+
+      // Rule of Seven — track only the 7 nearest within visualRange for
+      // cohesion + alignment. Sorted insertion keeps the array maintained.
+      if (d2 < visSq && d2 < top7dist[6]) {
+        let ins = 6;
+        while (ins > 0 && top7dist[ins - 1] > d2) {
+          top7dist[ins] = top7dist[ins - 1];
+          top7idx[ins]  = top7idx[ins - 1];
+          ins--;
+        }
+        top7dist[ins] = d2;
+        top7idx[ins]  = j;
+      }
+    }
+
+    // Cohesion + alignment from the top 7
+    tmpCoh.set(0, 0, 0);
+    tmpAli.set(0, 0, 0);
+    let topCount = 0;
+    for (let k = 0; k < 7; k++) {
+      const j = top7idx[k];
+      if (j < 0) break;
+      tmpCoh.add(positions[j]);
+      tmpAli.add(velocities[j]);
+      topCount++;
+    }
+    if (topCount > 0) {
+      tmpCoh.divideScalar(topCount).sub(pos);      // steering toward center of mass
+      tmpAli.divideScalar(topCount).sub(vel);      // steering toward avg velocity
+      vel.addScaledVector(tmpCoh, COHESION_WEIGHT  * dt);
+      vel.addScaledVector(tmpAli, ALIGNMENT_WEIGHT * dt);
+    }
+
+    if (sepCount > 0) {
+      vel.addScaledVector(tmpSep, SEPARATION_WEIGHT * dt);
+    }
+
+    // Keep within bounds — gentle inward force once a bird enters the margin
+    const dFromCenter = pos.length();
+    if (dFromCenter > BOUNDS_RADIUS - BOUNDS_MARGIN) {
+      // Stronger push the further out the bird is
+      const overshoot = dFromCenter - (BOUNDS_RADIUS - BOUNDS_MARGIN);
+      const strength  = Math.min(1.0, overshoot / BOUNDS_MARGIN);
+      tmpDelta.copy(pos).normalize().multiplyScalar(-BOUNDS_WEIGHT * strength * dt);
+      vel.add(tmpDelta);
+    }
+
+    // Enforce speed limits — a minSpeed > 0 keeps the flock from ever freezing
+    const speed = vel.length();
+    if (speed > MAX_SPEED)      vel.setLength(MAX_SPEED);
+    else if (speed < MIN_SPEED) vel.setLength(MIN_SPEED);
+
+    // Integrate position
+    pos.addScaledVector(vel, dt);
+  }
+}
+
+// ---------- Rendering ----------
+function updateInstances() {
+  for (let i = 0; i < NUM_BIRDS; i++) {
+    dummyObj.position.copy(positions[i]);
+    lookTarget.copy(positions[i]).add(velocities[i]);
+    dummyObj.lookAt(lookTarget);
+    dummyObj.updateMatrix();
+    birdMesh.setMatrixAt(i, dummyObj.matrix);
+  }
+  birdMesh.instanceMatrix.needsUpdate = true;
+}
+
+// Slow orbiting camera — using sin(t*k) for the angle instead of a pure
+// monotonic rate gives a subtle sweep-back that reads as hand-held.
+function updateCamera(t) {
+  const ang = t * 0.06 + Math.sin(t * 0.04) * 0.3;
+  const r   = 160;
+  camera.position.set(
+    Math.cos(ang) * r,
+    15 + Math.sin(t * 0.18) * 12,
+    Math.sin(ang) * r
+  );
+  camera.lookAt(0, 0, 0);
+}
+
+// ---------- Main loop ----------
+const t0 = performance.now() / 1000;
+let lastT = t0;
+
+function loop() {
+  const now = performance.now() / 1000;
+  const t   = now - t0;
+  // Cap dt for stability — tab backgrounding or a stall would otherwise
+  // teleport birds past each other, wrecking the grid query.
+  const dt  = Math.min(0.05, now - lastT);
+  lastT = now;
+
+  step(dt);
+  updateInstances();
+  updateCamera(t);
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+});
+
+loop();
+</script>
+</body>
+</html>
